@@ -173,8 +173,15 @@ fn copy_tree(from: &Path, to: &Path, root: &Path) -> Result<(), String> {
     for entry in fs::read_dir(from).map_err(|e| e.to_string())?.flatten() {
         let src = entry.path();
         let dst = to.join(entry.file_name());
-        if src.is_dir() { copy_tree(&src, &dst, root)?; }
-        else { fs::copy(&src, &dst).map_err(|e| e.to_string())?; }
+        let meta = fs::symlink_metadata(&src).map_err(|e| e.to_string())?;
+        // Never follow symlinks: copying one would pull external contents into
+        // the workspace and into the transcript diff.
+        if meta.file_type().is_symlink() { continue; }
+        if meta.is_dir() {
+            copy_tree(&src, &dst, root)?;
+        } else if meta.is_file() {
+            fs::copy(&src, &dst).map_err(|e| e.to_string())?;
+        }
     }
     Ok(())
 }

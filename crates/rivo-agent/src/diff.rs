@@ -20,6 +20,20 @@ pub struct Watched {
     pub label: String,
     /// File contents before the tool ran; `None` means the file did not exist.
     pub before: Option<String>,
+    /// A directory target: re-scan it after the tool to find newly added files.
+    pub is_dir: bool,
+    /// Descendants omitted by the size/depth limits.
+    pub skipped: usize,
+}
+
+impl Watched {
+    pub fn file(path: PathBuf, label: String, before: Option<String>) -> Self {
+        Self { path, label, before, is_dir: false, skipped: 0 }
+    }
+
+    fn dir(path: PathBuf, label: String, skipped: usize) -> Self {
+        Self { path, label, before: None, is_dir: true, skipped }
+    }
 }
 
 /// Maximum depth when expanding a directory target.
@@ -30,17 +44,17 @@ const MAX_FILE_BYTES: u64 = 1024 * 1024;
 /// Collect regular files below `dir`. Unlike `tools::collect_files`, this includes
 /// hidden names and deep paths, and it never follows symlinks: a symlink inside a
 /// deleted directory must not leak the contents of a file outside the workspace.
-fn collect_confined(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
-    if depth > MAX_DEPTH { return; }
+fn collect_confined(dir: &Path, out: &mut Vec<PathBuf>, depth: usize, skipped: &mut usize) {
+    if depth > MAX_DEPTH { *skipped += 1; return; }
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else { continue };
         if meta.file_type().is_symlink() { continue; }
         if meta.is_dir() {
-            collect_confined(&path, out, depth + 1);
-        } else if meta.is_file() && meta.len() <= MAX_FILE_BYTES {
-            out.push(path);
+            collect_confined(&path, out, depth + 1, skipped);
+        } else if meta.is_file() {
+            if meta.len() > MAX_FILE_BYTES { *skipped += 1; } else { out.push(path); }
         }
     }
 }
@@ -58,14 +72,19 @@ pub fn watch(ctx: &ToolContext, name: &str, args: &Value) -> Vec<Watched> {
     for (path, base_label) in watched_paths(ctx, name, args) {
         if path.is_dir() {
             let mut files = Vec::new();
-            collect_confined(&path, &mut files, 0);
+            let mut skipped = 0;
+            collect_confined(&path, &mut files, 0, &mut skipped);
             files.sort();
             for file in files {
                 let sub_label = descendant_label(&base_label, &path, &file);
-                out.push(Watched { before: fs::read_to_string(&file).ok(), path: file, label: sub_label });
+                let before = fs::read_to_string(&file).ok();
+                out.push(Watched::file(file, sub_label, before));
             }
+            // Keep the directory itself so build can find files added later.
+            out.push(Watched::dir(path, base_label, skipped));
         } else {
-            out.push(Watched { before: fs::read_to_string(&path).ok(), path, label: base_label });
+            let before = fs::read_to_string(&path).ok();
+            out.push(Watched::file(path, base_label, before));
         }
     }
     out
@@ -115,18 +134,36 @@ fn label(ctx: &ToolContext, path: &Path) -> String {
 
 /// Build a unified diff from snapshots taken before the tool ran. Returns `None`
 /// when no watched file changed.
+fn append_chunk(out: &mut String, lines: &mut usize, chunk: &str) -> bool {
+    if chunk.is_empty() { return true; }
+    let count = chunk.lines().count();
+    if *lines + count > MAX_LINES {
+        let room = MAX_LINES.saturating_sub(*lines);
+        let kept: String = chunk.lines().take(room).collect::<Vec<_>>().join("\n");
+        out.push_str(&kept);
+        out.push_str("\n… [diff truncated]\n");
+        *lines = MAX_LINES;
+        return false;
+    }
+    out.push_str(chunk);
+    *lines += count;
+    true
+}
+
 pub fn build(watched: &[Watched]) -> Option<String> {
     let mut out = String::new();
     let mut lines = 0usize;
     for w in watched {
-        // A copy/move destination may not exist before the tool runs. Expand it
-        // afterwards so its new files show up as additions.
         let mut changes: Vec<(String, Option<String>, Option<String>)> = Vec::new();
-        if w.before.is_none() && w.path.is_dir() {
+        let mut skipped = w.skipped;
+        if w.is_dir {
+            // Re-scan after the tool so files added by a copy/move are shown too.
             let mut files = Vec::new();
-            collect_confined(&w.path, &mut files, 0);
+            collect_confined(&w.path, &mut files, 0, &mut skipped);
             files.sort();
             for file in files {
+                // Files that already existed are watched individually.
+                if watched.iter().any(|other| other.path == file) { continue; }
                 let sub_label = descendant_label(&w.label, &w.path, &file);
                 changes.push((sub_label, None, fs::read_to_string(&file).ok()));
             }
@@ -137,49 +174,47 @@ pub fn build(watched: &[Watched]) -> Option<String> {
             if after == before { continue; }
             let a: Vec<String> = before.iter().flat_map(|s| s.lines().map(str::to_owned)).collect();
             let b: Vec<String> = after.iter().flat_map(|s| s.lines().map(str::to_owned)).collect();
-            // A trailing-newline change or a new/deleted empty file leaves the line
-            // lists equal. Report it explicitly instead of "files are identical".
+            // Equal line lists still hide real edits: newline and line-ending changes.
             let chunk = if a == b {
                 newline_diff(&label, before.as_deref(), after.as_deref())
             } else {
                 unified_diff(&a, &b, &format!("a/{label}"), &format!("b/{label}"))
             };
-            let chunk_lines = chunk.lines().count();
-            if lines + chunk_lines > MAX_LINES {
-                let room = MAX_LINES.saturating_sub(lines);
-                let kept: String = chunk.lines().take(room).collect::<Vec<_>>().join("\n");
-                out.push_str(&kept);
-                out.push_str("\n… [diff truncated]\n");
-                lines = MAX_LINES;
-                break;
-            }
-            out.push_str(&chunk);
-            lines += chunk_lines;
+            if !append_chunk(&mut out, &mut lines, &chunk) { return Some(out); }
         }
-        if lines >= MAX_LINES { break; }
+        if skipped > 0 {
+            let note = format!("… [{skipped} file(s) skipped: too large or too deep]\n");
+            if !append_chunk(&mut out, &mut lines, &note) { break; }
+        }
     }
     if out.is_empty() { None } else { Some(out) }
 }
 
-/// Diff for a change that line-based comparison sees as identical (trailing newline
-/// or file creation/emptying), so the UI never shows the "files are identical" marker
-/// for a real edit.
+/// Diff for changes the line-based comparison sees as identical: missing trailing
+/// newline, line-ending changes, and empty file creation/deletion.
 fn newline_diff(label: &str, before: Option<&str>, after: Option<&str>) -> String {
     let mut out = format!("--- a/{label}\n+++ b/{label}\n");
     match (before, after) {
         (None, Some("")) => out.push_str("@@ -0,0 +0,0 @@\n(created empty file)\n"),
         (Some(""), None) => out.push_str("@@ -1,0 +0,0 @@\n(deleted empty file)\n"),
         (Some(before), Some(after)) => {
-            // Show both sides so the direction is visible: the marker follows the
-            // side that lacks the trailing newline.
+            let last_no = before.lines().count().max(1);
             let last = after.lines().last().unwrap_or("");
-            out.push_str(&format!("@@ -1 +1 @@\n-{last}\n"));
-            if !before.ends_with('\n') {
-                out.push_str("\\ No newline at end of file\n");
-            }
-            out.push_str(&format!("+{last}\n"));
-            if !after.ends_with('\n') {
-                out.push_str("\\ No newline at end of file\n");
+            out.push_str(&format!("@@ -{last_no} +{last_no} @@\n"));
+            if before != after && before.replace("\r\n", "\n") == after.replace("\r\n", "\n") {
+                let from = if before.contains("\r\n") { "CRLF" } else { "LF" };
+                let to = if after.contains("\r\n") { "CRLF" } else { "LF" };
+                out.push_str(&format!(" {last}\n\\ line endings: {from} -> {to}\n"));
+            } else {
+                // The marker follows the side that lacks the trailing newline.
+                out.push_str(&format!("-{last}\n"));
+                if !before.ends_with('\n') {
+                    out.push_str("\\ No newline at end of file\n");
+                }
+                out.push_str(&format!("+{last}\n"));
+                if !after.ends_with('\n') {
+                    out.push_str("\\ No newline at end of file\n");
+                }
             }
         }
         _ => {}
@@ -325,8 +360,7 @@ mod tests {
         std::fs::write(sub.join("a.txt"), "hello\n").unwrap();
         let ctx = ToolContext::new(dir.clone(), crate::settings::AgentMode::Agent, Vec::new());
         let watched = watch(&ctx, "delete_file", &json!({"path":"nested","recursive":true}));
-        assert_eq!(watched.len(), 1, "{watched:?}");
-        assert_eq!(watched[0].before.as_deref(), Some("hello\n"));
+        assert!(watched.iter().any(|w| w.before.as_deref() == Some("hello\n")), "{watched:?}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -336,7 +370,7 @@ mod tests {
         let path = dir.join("f.txt");
         // Newline removed: the marker must follow the "+" row.
         std::fs::write(&path, "x").unwrap();
-        let w = Watched { path: path.clone(), label: "f.txt".into(), before: Some("x\n".into()) };
+        let w = Watched::file(path.clone(), "f.txt".into(), Some("x\n".into()));
         let diff = build(&[w]).unwrap();
         let rows: Vec<_> = diff.lines().collect();
         let plus = rows.iter().position(|l| l.starts_with("+x")).unwrap();
@@ -344,7 +378,7 @@ mod tests {
         assert!(!rows[..plus].iter().any(|l| l.starts_with("\\ No newline")), "{diff}");
         // Newline added: the marker must follow the "-" row.
         std::fs::write(&path, "x\n").unwrap();
-        let w = Watched { path: path.clone(), label: "f.txt".into(), before: Some("x".into()) };
+        let w = Watched::file(path.clone(), "f.txt".into(), Some("x".into()));
         let diff = build(&[w]).unwrap();
         let rows: Vec<_> = diff.lines().collect();
         let minus = rows.iter().position(|l| l.starts_with("-x")).unwrap();
@@ -357,10 +391,10 @@ mod tests {
         let dir = temp_dir("empty");
         let path = dir.join("e.txt");
         std::fs::write(&path, "").unwrap();
-        let w = Watched { path: path.clone(), label: "e.txt".into(), before: None };
+        let w = Watched::file(path.clone(), "e.txt".into(), None);
         assert!(build(&[w]).unwrap().contains("(created empty file)"));
         std::fs::remove_file(&path).unwrap();
-        let w = Watched { path: path.clone(), label: "e.txt".into(), before: Some("".into()) };
+        let w = Watched::file(path.clone(), "e.txt".into(), Some("".into()));
         assert!(build(&[w]).unwrap().contains("(deleted empty file)"));
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -371,7 +405,7 @@ mod tests {
         let dest = dir.join("copied");
         std::fs::create_dir_all(&dest).unwrap();
         std::fs::write(dest.join("a.txt"), "hello\n").unwrap();
-        let w = Watched { path: dest, label: "copied".into(), before: None };
+        let w = Watched::dir(dest, "copied".into(), 0);
         let diff = build(&[w]).unwrap();
         assert!(diff.contains("--- a/copied/a.txt"), "{diff}");
         assert!(diff.contains("+hello"), "{diff}");
@@ -393,9 +427,50 @@ mod tests {
         std::os::unix::fs::symlink(&outside, sub.join("link.txt")).unwrap();
         let ctx = ToolContext::new(dir.clone(), AgentMode::Agent, Vec::new());
         let watched = watch(&ctx, "delete_file", &json!({"path":".hidden","recursive":true}));
-        assert_eq!(watched.len(), 1, "{watched:?}");
-        assert_eq!(watched[0].before.as_deref(), Some("inner\n"));
+        assert!(watched.iter().any(|w| w.before.as_deref() == Some("inner\n")), "{watched:?}");
         assert!(!watched.iter().any(|w| w.label.contains("link.txt")), "{watched:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn newline_diff_uses_the_real_last_line_number() {
+        let d = newline_diff("f", Some("a\nb\nc"), Some("a\nb\nc\n"));
+        assert!(d.contains("@@ -3 +3 @@\n"), "{d}");
+        assert!(d.contains("-c\n\\ No newline at end of file\n+c\n"), "{d}");
+    }
+
+    #[test]
+    fn newline_diff_distinguishes_line_ending_direction() {
+        let to_lf = newline_diff("f", Some("a\r\nb\r\n"), Some("a\nb\n"));
+        assert!(to_lf.contains("line endings: CRLF -> LF"), "{to_lf}");
+        let to_crlf = newline_diff("f", Some("a\nb\n"), Some("a\r\nb\r\n"));
+        assert!(to_crlf.contains("line endings: LF -> CRLF"), "{to_crlf}");
+        assert_ne!(to_lf, to_crlf);
+    }
+
+    #[test]
+    fn build_finds_files_added_to_an_existing_directory() {
+        let dir = temp_dir("existing");
+        let dest = dir.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("old.txt"), "old\n").unwrap();
+        let watched = watch(
+            &crate::tools::ToolContext::new(dir.clone(), crate::settings::AgentMode::Agent, Vec::new()),
+            "copy_file",
+            &serde_json::json!({"from":"src","to":"dest","recursive":true}),
+        );
+        std::fs::write(dest.join("new.txt"), "new\n").unwrap();
+        let diff = build(&watched).unwrap();
+        assert!(diff.contains("--- a/dest/new.txt"), "{diff}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn build_notices_skipped_large_files() {
+        let dir = temp_dir("skipped");
+        let w = Watched { path: dir.clone(), label: "dir".into(), before: None, is_dir: true, skipped: 2 };
+        let diff = build(&[w]).unwrap();
+        assert!(diff.contains("2 file(s) skipped"), "{diff}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }
