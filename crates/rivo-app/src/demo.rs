@@ -15,43 +15,32 @@ pub fn demo_session() -> Session {
 
     s.push(Message::new(
         Role::User,
-        "List the files in this workspace, then tell me how the agent is structured.",
+        "Add a short overview to the README and document the architecture.",
     ));
-
-    let mut a = Message::new(
-        Role::Assistant,
-        "I'll map the workspace first, then trace the agent loop from the UI down to the tools.",
-    );
-    a.tools.push(done(
-        "call-1",
-        "list_dir",
-        r#"{"path":"."}"#,
-        "  crates/\n  crates/rivo-agent/  (4096 bytes)\n  crates/rivo-app/  (4096 bytes)\n  vendor/rune/  (4096 bytes)\n  Cargo.toml  (612 bytes)\n  README.md  (2210 bytes)\n",
-    ));
-    s.push(a);
-
-    s.push(Message::new(
-        Role::Assistant,
-        "The layout is small on purpose:\n\n- **`rivo-agent`** — tools, an OpenAI-compatible streaming provider and the turn loop. It knows nothing about the UI.\n- **`rivo-app`** — the Rune desktop shell, transcript and composer.\n\nThe engine emits events over a channel; `AppSpec::poll` folds them into the view state. That keeps every frame owned by Rune and every tool call testable without a window.",
-    ));
-
-    s.push(Message::new(Role::User, "Add a short overview to the README."));
 
     let mut b = Message::new(
         Role::Assistant,
         "Writing the section now. The write is confined to the workspace root, so the tool cannot touch files outside it.",
     );
-    b.tools.push(done(
+    b.tools.push(done_with_diff(
         "call-2",
         "write_file",
         r##"{"path":"docs/overview.md","content":"# Rivo\n\nA native coding agent built with Rune."}"##,
         "wrote 78 bytes to docs/overview.md",
+        "--- a/docs/overview.md\n+++ b/docs/overview.md\n@@ -1,0 +1,3 @@\n+# Rivo\n+\n+A native coding agent built with Rune.\n",
+    ));
+    b.tools.push(done_with_diff(
+        "call-4",
+        "edit_file",
+        r##"{"path":"README.md","old_string":"Rivo is a native coding agent.","new_string":"Rivo is a native coding agent built with Rune.\nIt runs every tool call inside the workspace root."}"##,
+        "edited README.md",
+        "--- a/README.md\n+++ b/README.md\n@@ -4,3 +4,4 @@\n ## Architecture\n \n-Rivo is a native coding agent.\n+Rivo is a native coding agent built with Rune.\n+It runs every tool call inside the workspace root.\n",
     ));
     s.push(b);
 
     s.push(Message::new(
         Role::Assistant,
-        "Added `docs/overview.md`. The architecture section now explains the channel boundary between the engine and the UI.",
+        "Added `docs/overview.md` and updated the README. The architecture section now explains the channel boundary between the engine and the UI.",
     ));
     s
 }
@@ -76,5 +65,11 @@ fn done(id: &str, name: &str, args: &str, result: &str) -> ToolCall {
     c.finished = true;
     c.result = Some(result.into());
     c.ok = true;
+    c
+}
+
+fn done_with_diff(id: &str, name: &str, args: &str, result: &str, diff: &str) -> ToolCall {
+    let mut c = done(id, name, args, result);
+    c.diff = Some(diff.into());
     c
 }

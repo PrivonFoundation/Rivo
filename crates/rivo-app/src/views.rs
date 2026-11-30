@@ -35,6 +35,10 @@ static CHECK: Icon = Icon {
     name: "rivo-check", view: 16.0,
     body: r#"<path d="M3 8.5L6.5 12L13 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
+static FILE: Icon = Icon {
+    name: "rivo-file", view: 16.0,
+    body: r#"<path d="M4 2h5l3 3v8.5H4z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/><path d="M9 2v3h3" stroke="currentColor" stroke-width="1.2" fill="none"/>"#,
+};
 static RUNNING: Icon = Icon {
     name: "rivo-running", view: 16.0,
     body: r#"<circle cx="8" cy="8" r="3.5" fill="currentColor"/>"#,
@@ -293,24 +297,48 @@ fn tool_card(call: &ToolCall, k: &Kit) -> El {
         }
         Err(_) => call.arguments.clone(),
     };
+    let diff = call.diff.as_ref().filter(|d| !d.is_empty());
+    let title = diff.map(|_| diff_title(call));
+    // A diff says more than the raw JSON arguments, so show the file instead.
+    let detail = title.clone().unwrap_or_else(|| args.clone());
     let header = row().gap(7.0).center_y()
         .child(if call.finished { icon(&CHECK, 13.0) } else { icon(&RUNNING, 13.0) }.color(tone))
         .child(text(call.name.clone()).font(k.ty.ui_medium).color(c.text_base))
         .child(text(status).font(k.ty.small).color(tone))
         .grow(1.0);
     let mut body = col().key(format!("tool-{}", call.id)).w_full().radius(k.radius.md)
-        .border(1.0, c.border_weak).fill(c.layer_01).padding(10.0).gap(7.0)
+        .border(1.0, if diff.is_some() { c.border_strong } else { c.border_weak })
+        .fill(c.layer_01).padding(10.0).gap(7.0)
         .child(header)
-        .child(text(args).font(k.ty.mono).color(c.text_muted).wrap().selectable(true));
+        .child(text(detail).font(k.ty.mono).color(if diff.is_some() { c.text_base } else { c.text_muted }).wrap().selectable(true));
+    if let Some(diff) = diff {
+        body = body.child(diff_block(diff, k, &format!("tool-diff-{}", call.id), title.as_deref()));
+    }
     if let Some(result) = &call.result {
         body = body.child(
-            el().key(format!("tool-result-{}", call.id)).w_full().max_h(130.0)
-                .padding(8.0).radius(k.radius.sm).fill(c.layer_02)
+            el().key(format!("tool-result-{}", call.id)).w_full().max_h(60.0)
+                .padding(6.0).radius(k.radius.sm).fill(c.layer_02)
                 .scroll(rune::ScrollSpec { stick_bottom: true })
-                .child(text(result.clone()).font(k.ty.mono).color(if call.ok { c.text_base } else { c.danger.fg }).wrap().selectable(true)),
+                .child(text(result.clone()).font(k.ty.small).color(if call.ok { c.text_muted } else { c.danger.fg }).wrap().selectable(true)),
         );
     }
     body
+}
+
+/// Short label for a tool card that carries a diff.
+fn diff_title(call: &ToolCall) -> String {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&call.arguments) {
+        if let Some(raw) = v.get("path").or_else(|| v.get("to")).and_then(serde_json::Value::as_str) {
+            return raw.to_string();
+        }
+        if let Some(patch) = v.get("patch").and_then(serde_json::Value::as_str) {
+            let n = patch.lines().filter(|l| {
+                l.starts_with("*** Add File:") || l.starts_with("*** Update File:") || l.starts_with("*** Delete File:")
+            }).count();
+            return format!("{n} files");
+        }
+    }
+    call.name.clone()
 }
 
 fn fmt_json(v: &serde_json::Value, depth: usize, out: &mut String) {
@@ -417,7 +445,7 @@ fn parse_hunk(line: &str) -> Option<(usize, usize)> {
     Some((old, new))
 }
 
-fn diff_block(diff: &str, k: &Kit, key: &str) -> El {
+fn diff_block(diff: &str, k: &Kit, key: &str, title: Option<&str>) -> El {
     let c = &k.c;
     let mut old_no = 1usize;
     let mut new_no = 1usize;
@@ -431,59 +459,70 @@ fn diff_block(diff: &str, k: &Kit, key: &str) -> El {
                 old_no = old;
                 new_no = new;
             }
-            rows = rows.child(row().key(format!("{key}-h{n}")).w_full().px(8.0).py(3.0)
-                .child(text(line).font(k.ty.small).color(c.text_muted)));
+            rows = rows.child(row().key(format!("{key}-h{n}")).w_full().px(8.0).py(2.0)
+                .child(text(line.to_string()).font(k.ty.small).color(c.text_accent)));
             continue;
         }
         if line.starts_with("---") || line.starts_with("+++") || line.starts_with("diff ") || line.starts_with("index ") {
-            rows = rows.child(row().key(format!("{key}-h{n}")).w_full().px(8.0).py(3.0)
-                .child(text(line).font(k.ty.small).color(c.text_muted)));
+            rows = rows.child(row().key(format!("{key}-h{n}")).w_full().px(8.0).py(2.0)
+                .child(text(line.to_string()).font(k.ty.small).color(c.text_faint)));
             continue;
         }
-        let (old_label, new_label, tint) = match line.as_bytes().first() {
+        let (sign, old_label, new_label, tint, sign_color) = match line.as_bytes().first() {
             Some(b'+') => {
                 added += 1;
                 let label = new_no.to_string();
                 new_no += 1;
-                (String::new(), label, Some(c.success.fg.alpha(0.14)))
+                ("+", String::new(), label, Some(c.success.fg.alpha(0.17)), c.success.fg)
             }
             Some(b'-') => {
                 removed += 1;
                 let label = old_no.to_string();
                 old_no += 1;
-                (label, String::new(), Some(c.danger.fg.alpha(0.14)))
+                ("−", label, String::new(), Some(c.danger.fg.alpha(0.17)), c.danger.fg)
             }
-            Some(b'\\') => (String::new(), String::new(), None),
+            Some(b'\\') => (" ", String::new(), String::new(), None, c.text_faint),
             _ => {
                 let old = old_no.to_string();
                 let new = new_no.to_string();
                 old_no += 1;
                 new_no += 1;
-                (old, new, None)
+                (" ", old, new, None, c.text_faint)
             }
         };
-        let shown = if line.is_empty() { " " } else { line };
-        let mut r = row().key(format!("{key}-l{n}")).w_full().px(6.0).py(1.0);
+        let body = if line.is_empty() { "" } else { &line[1..] };
+        let mut r = row().key(format!("{key}-l{n}")).w_full().min_h(17.0).px(6.0).py(1.0);
         if let Some(tint) = tint {
             r = r.fill(tint);
         }
-        r = r.child(row().w(34.0).justify_end().pr(6.0)
+        r = r.child(row().w(24.0).justify_end().pr(6.0)
             .child(text(old_label).font(k.ty.small).color(c.text_faint)));
-        r = r.child(row().w(34.0).justify_end().pr(6.0)
+        r = r.child(row().w(24.0).justify_end().pr(6.0)
             .child(text(new_label).font(k.ty.small).color(c.text_faint)));
-        r = r.child(text(shown).font(k.ty.mono).color(c.text_base).wrap().w_full());
+        r = r.child(row().w(12.0).child(text(sign.to_string()).font(k.ty.mono).color(sign_color)));
+        r = r.child(text(body.to_string()).font(k.ty.mono)
+            .color(if tint.is_some() { c.text_base } else { c.text_muted }).wrap().w_full());
         rows = rows.child(r);
     }
+    let label = title.unwrap_or("Diff");
+    let badge = |value: String, tint: rune::Color, fg: rune::Color| {
+        row().padding(3.0).radius(k.radius.sm).fill(tint)
+            .child(text(value).font(k.ty.small_medium).color(fg))
+    };
     let summary = row().w_full().justify_between().center_y()
-        .child(text("Diff").font(k.ty.small_medium).color(c.text_muted))
-        .child(row().gap(8.0)
-            .child(text(format!("+{added}")).font(k.ty.small_medium).color(c.success.fg))
-            .child(text(format!("−{removed}")).font(k.ty.small_medium).color(c.danger.fg)));
+        .child(row().gap(7.0).center_y()
+            .child(icon(&FILE, 12.0).color(c.text_accent))
+            .child(text(label.to_string()).font(k.ty.ui_compact).color(c.text_base).truncate()))
+        .child(row().gap(6.0).center_y()
+            .child(badge(format!("+{added}"), c.success.fg.alpha(0.18), c.success.fg))
+            .child(badge(format!("−{removed}"), c.danger.fg.alpha(0.18), c.danger.fg)));
     col().key(key.to_string()).w_full().max_w(760.0)
-        .radius(k.radius.md).border(1.0, c.border_weak).fill(c.layer_02)
-        .padding(10.0).gap(6.0)
+        .radius(k.radius.md).border(1.0, c.border_strong).fill(c.layer_02)
+        .padding(10.0).gap(8.0)
         .child(summary)
-        .child(rows)
+        .child(el().key(format!("{key}-rule")).w_full().h(1.0).fill(c.border_weak).a11y_hidden())
+        .child(el().key(format!("{key}-rows")).w_full().max_h(230.0).min_h(0.0)
+            .scroll(rune::ScrollSpec { stick_bottom: false }).child(rows))
 }
 
 fn message(m: &Message, k: &Kit, streaming: bool, i: usize) -> El {
@@ -497,7 +536,7 @@ fn message(m: &Message, k: &Kit, streaming: bool, i: usize) -> El {
                     Segment::Prose(text) => el().key(key).child(Markdown::new(text)
                         .streaming(streaming).reveal(if streaming { 0.12 } else { 0.0 }).selectable(true).build(k)),
                     Segment::Code { lang, code } => code_block(lang.as_deref(), &code, k, &key),
-                    Segment::Diff(diff) => diff_block(&diff, k, &key),
+                    Segment::Diff(diff) => diff_block(&diff, k, &key, None),
                 });
             }
         }

@@ -1073,12 +1073,13 @@ impl Rivo {
                     last.tools.push(call);
                 }
             }
-            EventKind::ToolFinished { id, result, ok } => {
+            EventKind::ToolFinished { id, result, ok, diff } => {
                 if let Some(last) = session.last_assistant_mut() {
                     if let Some(call) = last.tools.iter_mut().find(|c| c.id == id) {
                         call.finished = true;
                         call.ok = ok;
                         call.result = Some(result);
+                        call.diff = diff;
                     }
                 }
             }
