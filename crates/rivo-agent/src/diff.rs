@@ -22,12 +22,25 @@ pub struct Watched {
     pub before: Option<String>,
 }
 
-/// Resolve and snapshot every file a tool is about to touch.
+/// Resolve and snapshot every file a tool is about to touch. Directory targets
+/// (recursive delete, move or copy) are expanded into their text descendants, since
+/// a directory itself cannot be read as text.
 pub fn watch(ctx: &ToolContext, name: &str, args: &Value) -> Vec<Watched> {
-    watched_paths(ctx, name, args)
-        .into_iter()
-        .map(|(path, label)| Watched { before: fs::read_to_string(&path).ok(), path, label })
-        .collect()
+    let mut out = Vec::new();
+    for (path, base_label) in watched_paths(ctx, name, args) {
+        if path.is_dir() {
+            let mut files = Vec::new();
+            crate::tools::collect_files(&path, &mut files, 0);
+            files.sort();
+            for file in files {
+                let sub_label = label(ctx, &file);
+                out.push(Watched { before: fs::read_to_string(&file).ok(), path: file, label: sub_label });
+            }
+        } else {
+            out.push(Watched { before: fs::read_to_string(&path).ok(), path, label: base_label });
+        }
+    }
+    out
 }
 
 fn watched_paths(ctx: &ToolContext, name: &str, args: &Value) -> Vec<(PathBuf, String)> {
@@ -82,7 +95,13 @@ pub fn build(watched: &[Watched]) -> Option<String> {
         if after == w.before { continue; }
         let a: Vec<String> = w.before.iter().flat_map(|s| s.lines().map(str::to_owned)).collect();
         let b: Vec<String> = after.iter().flat_map(|s| s.lines().map(str::to_owned)).collect();
-        let chunk = unified_diff(&a, &b, &format!("a/{}", w.label), &format!("b/{}", w.label));
+        // A trailing-newline change or a new empty file leaves the line lists equal.
+        // Report it explicitly instead of publishing "files are identical".
+        let chunk = if a == b {
+            newline_diff(&w.label, w.before.as_deref(), after.as_deref())
+        } else {
+            unified_diff(&a, &b, &format!("a/{}", w.label), &format!("b/{}", w.label))
+        };
         let chunk_lines = chunk.lines().count();
         if lines + chunk_lines > MAX_LINES {
             let room = MAX_LINES.saturating_sub(lines);
@@ -95,6 +114,29 @@ pub fn build(watched: &[Watched]) -> Option<String> {
         lines += chunk_lines;
     }
     if out.is_empty() { None } else { Some(out) }
+}
+
+/// Diff for a change that line-based comparison sees as identical (trailing newline
+/// or file creation/emptying), so the UI never shows the "files are identical" marker
+/// for a real edit.
+fn newline_diff(label: &str, before: Option<&str>, after: Option<&str>) -> String {
+    let mut out = format!("--- a/{label}\n+++ b/{label}\n");
+    if before.is_none() {
+        out.push_str("@@ -0,0 +0,0 @@\n(created empty file)\n");
+    } else if after.is_none() || after == Some("") {
+        out.push_str("@@ -1,0 +0,0 @@\n(file emptied)\n");
+    } else {
+        let text = after.unwrap_or("");
+        let last = text.lines().last().unwrap_or("");
+        out.push_str(&format!("@@ -1 +1 @@\n {last}\n"));
+        if !before.unwrap_or("").ends_with('\n') {
+            out.push_str("\\ No newline at end of file\n");
+        }
+        if !text.ends_with('\n') {
+            out.push_str("\\ No newline at end of file\n");
+        }
+    }
+    out
 }
 
 /// Unified diff of two line lists, with `CONTEXT` lines around each change group.
@@ -110,15 +152,22 @@ pub fn unified_diff(a: &[String], b: &[String], name_a: &str, name_b: &str) -> S
         }
         groups.push((idx, idx));
     }
+    // Carry the prefix counts forward instead of rescanning ops[..start] per group.
+    let mut old_prefix = 0usize;
+    let mut new_prefix = 0usize;
+    let mut cursor = 0usize;
     for (first, last) in groups {
-        let start = first.saturating_sub(CONTEXT);
+        let start = first.saturating_sub(CONTEXT).max(cursor);
         let end = (last + CONTEXT + 1).min(ops.len());
-        let old_before = ops[..start].iter().filter(|(c, _)| *c != '+').count();
-        let new_before = ops[..start].iter().filter(|(c, _)| *c != '-').count();
+        old_prefix += ops[cursor..start].iter().filter(|(c, _)| *c != '+').count();
+        new_prefix += ops[cursor..start].iter().filter(|(c, _)| *c != '-').count();
         let old_count = ops[start..end].iter().filter(|(c, _)| *c != '+').count();
         let new_count = ops[start..end].iter().filter(|(c, _)| *c != '-').count();
-        out.push_str(&format!("@@ -{},{} +{},{} @@\n", old_before + 1, old_count, new_before + 1, new_count));
+        out.push_str(&format!("@@ -{},{} +{},{} @@\n", old_prefix + 1, old_count, new_prefix + 1, new_count));
         for (c, text) in &ops[start..end] { out.push_str(&format!("{c}{text}\n")); }
+        old_prefix += old_count;
+        new_prefix += new_count;
+        cursor = end;
     }
     out
 }
@@ -181,5 +230,43 @@ mod tests {
     #[test]
     fn identical_files_have_no_diff() {
         assert_eq!(unified_diff(&lines("a\nb\n"), &lines("a\nb\n"), "a/f", "b/f"), "(files are identical)");
+    }
+
+    #[test]
+    fn trailing_newline_change_is_reported() {
+        let d = newline_diff("f", Some("x"), Some("x\n"));
+        assert!(d.contains("--- a/f\n+++ b/f\n"), "{d}");
+        assert!(d.contains("\\ No newline at end of file"), "{d}");
+        assert!(!d.contains("files are identical"), "{d}");
+    }
+
+    #[test]
+    fn created_empty_file_gets_a_diff() {
+        let d = newline_diff("f", None, Some(""));
+        assert!(d.contains("(created empty file)"), "{d}");
+    }
+
+    #[test]
+    fn separated_changes_produce_multiple_hunks() {
+        let old = lines("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n");
+        let new = lines("A\nb\nc\nd\ne\nf\ng\nh\ni\nJ\n");
+        let d = unified_diff(&old, &new, "a/f", "b/f");
+        assert_eq!(d.lines().filter(|l| l.starts_with("@@")).count(), 2, "{d}");
+        assert!(d.contains("-a\n") && d.contains("-j\n"), "{d}");
+    }
+
+    #[test]
+    fn directory_targets_are_expanded_into_file_snapshots() {
+        use crate::tools::ToolContext;
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("rivo-diff-dir-test-{}", std::process::id()));
+        let sub = dir.join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("a.txt"), "hello\n").unwrap();
+        let ctx = ToolContext::new(dir.clone(), crate::settings::AgentMode::Agent, Vec::new());
+        let watched = watch(&ctx, "delete_file", &json!({"path":"nested","recursive":true}));
+        assert_eq!(watched.len(), 1, "{watched:?}");
+        assert_eq!(watched[0].before.as_deref(), Some("hello\n"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

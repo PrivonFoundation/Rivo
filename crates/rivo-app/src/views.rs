@@ -437,6 +437,15 @@ fn code_block(lang: Option<&str>, code: &str, k: &Kit, key: &str) -> El {
     frame.child(lines)
 }
 
+/// Strip a recognized ASCII diff marker. Other rows (including Unicode-leading
+/// text) are returned whole so slicing never lands inside a UTF-8 character.
+fn diff_row_body(line: &str) -> &str {
+    match line.as_bytes().first() {
+        Some(b'+' | b'-' | b' ' | b'\\') => &line[1..],
+        _ => line,
+    }
+}
+
 fn parse_hunk(line: &str) -> Option<(usize, usize)> {
     let old = line.split('-').nth(1)?
         .split(|c: char| !c.is_ascii_digit()).find(|s| !s.is_empty())?.parse().ok()?;
@@ -452,8 +461,27 @@ fn diff_block(diff: &str, k: &Kit, key: &str, title: Option<&str>) -> El {
     let mut added = 0usize;
     let mut removed = 0usize;
     let mut rows = col().w_full();
-    for (n, line) in diff.lines().enumerate() {
-        let line = line.strip_suffix('\r').unwrap_or(line);
+    let mut lines = diff.lines().peekable();
+    let mut n = 0usize;
+    while let Some(raw) = lines.next() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        // File headers are only metadata outside a hunk, and always come as a pair.
+        // Content rows such as `+++counter;` must stay additions, not headers.
+        if !line.starts_with("@@")
+            && line.starts_with("--- ")
+            && lines.peek().is_some_and(|next| next.starts_with("+++ "))
+        {
+            let plus_raw = lines.next().unwrap();
+            let plus = plus_raw.strip_suffix('\r').unwrap_or(plus_raw);
+            for meta in [line, plus] {
+                rows = rows.child(row().key(format!("{key}-h{n}")).w_full().px(8.0).py(2.0)
+                    .child(text(meta.to_string()).font(k.ty.small).color(c.text_faint)));
+                n += 1;
+            }
+            old_no = 1;
+            new_no = 1;
+            continue;
+        }
         if line.starts_with("@@") {
             if let Some((old, new)) = parse_hunk(line) {
                 old_no = old;
@@ -461,36 +489,34 @@ fn diff_block(diff: &str, k: &Kit, key: &str, title: Option<&str>) -> El {
             }
             rows = rows.child(row().key(format!("{key}-h{n}")).w_full().px(8.0).py(2.0)
                 .child(text(line.to_string()).font(k.ty.small).color(c.text_accent)));
+            n += 1;
             continue;
         }
-        if line.starts_with("---") || line.starts_with("+++") || line.starts_with("diff ") || line.starts_with("index ") {
-            rows = rows.child(row().key(format!("{key}-h{n}")).w_full().px(8.0).py(2.0)
-                .child(text(line.to_string()).font(k.ty.small).color(c.text_faint)));
-            continue;
-        }
-        let (sign, old_label, new_label, tint, sign_color) = match line.as_bytes().first() {
+        // Slice off a prefix only when it is a recognized ASCII diff marker. An
+        // arbitrary Unicode-leading row must be shown whole, not cut mid-character.
+        let (sign, body, old_label, new_label, tint, sign_color) = match line.as_bytes().first() {
             Some(b'+') => {
                 added += 1;
                 let label = new_no.to_string();
                 new_no += 1;
-                ("+", String::new(), label, Some(c.success.fg.alpha(0.17)), c.success.fg)
+                ("+", diff_row_body(line), String::new(), label, Some(c.success.fg.alpha(0.17)), c.success.fg)
             }
             Some(b'-') => {
                 removed += 1;
                 let label = old_no.to_string();
                 old_no += 1;
-                ("−", label, String::new(), Some(c.danger.fg.alpha(0.17)), c.danger.fg)
+                ("−", diff_row_body(line), label, String::new(), Some(c.danger.fg.alpha(0.17)), c.danger.fg)
             }
-            Some(b'\\') => (" ", String::new(), String::new(), None, c.text_faint),
-            _ => {
+            Some(b'\\') => (" ", diff_row_body(line), String::new(), String::new(), None, c.text_faint),
+            Some(b' ') => {
                 let old = old_no.to_string();
                 let new = new_no.to_string();
                 old_no += 1;
                 new_no += 1;
-                (" ", old, new, None, c.text_faint)
+                (" ", diff_row_body(line), old, new, None, c.text_faint)
             }
+            _ => (" ", diff_row_body(line), String::new(), String::new(), None, c.text_faint),
         };
-        let body = if line.is_empty() { "" } else { &line[1..] };
         let mut r = row().key(format!("{key}-l{n}")).w_full().min_h(17.0).px(6.0).py(1.0);
         if let Some(tint) = tint {
             r = r.fill(tint);
@@ -503,6 +529,7 @@ fn diff_block(diff: &str, k: &Kit, key: &str, title: Option<&str>) -> El {
         r = r.child(text(body.to_string()).font(k.ty.mono)
             .color(if tint.is_some() { c.text_base } else { c.text_muted }).wrap().w_full());
         rows = rows.child(r);
+        n += 1;
     }
     let label = title.unwrap_or("Diff");
     let badge = |value: String, tint: rune::Color, fg: rune::Color| {
@@ -1602,4 +1629,19 @@ pub fn settings_page(s: &Rivo, k: &Kit, inset: f32) -> El {
                 .child(footer)));
 
     rune_kit::root(body, layer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::diff_row_body;
+
+    #[test]
+    fn diff_rows_keep_unicode_text_whole() {
+        let unicode = "… o linie care începe cu Unicode";
+        assert_eq!(diff_row_body(unicode), unicode);
+        assert_eq!(diff_row_body("+added"), "added");
+        assert_eq!(diff_row_body("-removed"), "removed");
+        assert_eq!(diff_row_body(" context"), "context");
+        assert_eq!(diff_row_body("\\ No newline at end of file"), " No newline at end of file");
+    }
 }

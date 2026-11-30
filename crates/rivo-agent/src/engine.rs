@@ -120,7 +120,9 @@ fn execute(
             };
             let ok = result.is_ok();
             let text = result.unwrap_or_else(|e| e);
-            let diff = if ok { crate::diff::build(&watched) } else { None };
+            // Build the diff even when the tool failed: apply_patch can write some
+            // files before erroring. A no-op still yields None; `ok` remains unchanged.
+            let diff = crate::diff::build(&watched);
             send(EventKind::ToolFinished { id: call.id.clone(), result: text.clone(), ok, diff: diff.clone() });
             call.result = Some(text);
             call.ok = ok;
