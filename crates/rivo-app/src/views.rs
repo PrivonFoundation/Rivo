@@ -446,12 +446,70 @@ fn diff_row_body(line: &str) -> &str {
     }
 }
 
-fn parse_hunk(line: &str) -> Option<(usize, usize)> {
-    let old = line.split('-').nth(1)?
-        .split(|c: char| !c.is_ascii_digit()).find(|s| !s.is_empty())?.parse().ok()?;
-    let new = line.split('+').nth(1)?
-        .split(|c: char| !c.is_ascii_digit()).find(|s| !s.is_empty())?.parse().ok()?;
-    Some((old, new))
+/// Parse `@@ -old_start,old_count +new_start,new_count @@`.
+fn parse_hunk(line: &str) -> Option<(usize, usize, usize, usize)> {
+    let mut fields = line.split_whitespace();
+    let old = fields.find(|f| f.starts_with('-'))?;
+    let new = fields.find(|f| f.starts_with('+'))?;
+    let parse = |field: &str| -> Option<(usize, usize)> {
+        let mut parts = field[1..].split(',');
+        let start = parts.next()?.parse().ok()?;
+        let count = parts.next().and_then(|v| v.parse().ok()).unwrap_or(1);
+        Some((start, count))
+    };
+    let (old_start, old_count) = parse(old)?;
+    let (new_start, new_count) = parse(new)?;
+    Some((old_start, old_count, new_start, new_count))
+}
+
+/// A `--- ` / `+++ ` pair is a file header only outside a hunk. Inside a hunk
+/// those rows are ordinary removed/added content.
+fn is_file_header(line: &str, next: Option<&&str>, hunk_active: bool) -> bool {
+    !hunk_active && line.starts_with("--- ") && next.is_some_and(|n| n.starts_with("+++ "))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiffRowKind { Header, Hunk, Added, Removed, Context, Other }
+
+/// Classify diff rows before they reach the UI. Hunk lengths are tracked so a
+/// `--- old` / `+++ new` pair *inside* a hunk stays content, not a file header.
+fn diff_rows(diff: &str) -> Vec<(DiffRowKind, String)> {
+    let mut out = Vec::new();
+    let mut lines = diff.lines().peekable();
+    let mut old_left = 0usize;
+    let mut new_left = 0usize;
+    while let Some(raw) = lines.next() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if is_file_header(line, lines.peek(), old_left > 0 || new_left > 0) {
+            let plus_raw = lines.next().unwrap();
+            let plus = plus_raw.strip_suffix('\r').unwrap_or(plus_raw);
+            out.push((DiffRowKind::Header, line.to_string()));
+            out.push((DiffRowKind::Header, plus.to_string()));
+            old_left = 0;
+            new_left = 0;
+            continue;
+        }
+        if line.starts_with("@@") {
+            if let Some((_, old_count, _, new_count)) = parse_hunk(line) {
+                old_left = old_count;
+                new_left = new_count;
+            }
+            out.push((DiffRowKind::Hunk, line.to_string()));
+            continue;
+        }
+        let kind = match line.as_bytes().first() {
+            Some(b'+') => { new_left = new_left.saturating_sub(1); DiffRowKind::Added }
+            Some(b'-') => { old_left = old_left.saturating_sub(1); DiffRowKind::Removed }
+            Some(b' ') => {
+                old_left = old_left.saturating_sub(1);
+                new_left = new_left.saturating_sub(1);
+                DiffRowKind::Context
+            }
+            _ => DiffRowKind::Other,
+        };
+        out.push((kind, diff_row_body(line).to_string()));
+    }
+    out
 }
 
 fn diff_block(diff: &str, k: &Kit, key: &str, title: Option<&str>) -> El {
@@ -461,61 +519,41 @@ fn diff_block(diff: &str, k: &Kit, key: &str, title: Option<&str>) -> El {
     let mut added = 0usize;
     let mut removed = 0usize;
     let mut rows = col().w_full();
-    let mut lines = diff.lines().peekable();
-    let mut n = 0usize;
-    while let Some(raw) = lines.next() {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-        // File headers are only metadata outside a hunk, and always come as a pair.
-        // Content rows such as `+++counter;` must stay additions, not headers.
-        if !line.starts_with("@@")
-            && line.starts_with("--- ")
-            && lines.peek().is_some_and(|next| next.starts_with("+++ "))
-        {
-            let plus_raw = lines.next().unwrap();
-            let plus = plus_raw.strip_suffix('\r').unwrap_or(plus_raw);
-            for meta in [line, plus] {
-                rows = rows.child(row().key(format!("{key}-h{n}")).w_full().px(8.0).py(2.0)
-                    .child(text(meta.to_string()).font(k.ty.small).color(c.text_faint)));
-                n += 1;
-            }
-            old_no = 1;
-            new_no = 1;
-            continue;
-        }
-        if line.starts_with("@@") {
-            if let Some((old, new)) = parse_hunk(line) {
+    for (n, (kind, body)) in diff_rows(diff).into_iter().enumerate() {
+        if matches!(kind, DiffRowKind::Header | DiffRowKind::Hunk) {
+            if kind == DiffRowKind::Header {
+                old_no = 1;
+                new_no = 1;
+            } else if let Some((old, _, new, _)) = parse_hunk(&body) {
                 old_no = old;
                 new_no = new;
             }
             rows = rows.child(row().key(format!("{key}-h{n}")).w_full().px(8.0).py(2.0)
-                .child(text(line.to_string()).font(k.ty.small).color(c.text_accent)));
-            n += 1;
+                .child(text(body).font(k.ty.small)
+                    .color(if kind == DiffRowKind::Hunk { c.text_accent } else { c.text_faint })));
             continue;
         }
-        // Slice off a prefix only when it is a recognized ASCII diff marker. An
-        // arbitrary Unicode-leading row must be shown whole, not cut mid-character.
-        let (sign, body, old_label, new_label, tint, sign_color) = match line.as_bytes().first() {
-            Some(b'+') => {
+        let (sign, old_label, new_label, tint, sign_color) = match kind {
+            DiffRowKind::Added => {
                 added += 1;
                 let label = new_no.to_string();
                 new_no += 1;
-                ("+", diff_row_body(line), String::new(), label, Some(c.success.fg.alpha(0.17)), c.success.fg)
+                ("+", String::new(), label, Some(c.success.fg.alpha(0.17)), c.success.fg)
             }
-            Some(b'-') => {
+            DiffRowKind::Removed => {
                 removed += 1;
                 let label = old_no.to_string();
                 old_no += 1;
-                ("−", diff_row_body(line), label, String::new(), Some(c.danger.fg.alpha(0.17)), c.danger.fg)
+                ("−", label, String::new(), Some(c.danger.fg.alpha(0.17)), c.danger.fg)
             }
-            Some(b'\\') => (" ", diff_row_body(line), String::new(), String::new(), None, c.text_faint),
-            Some(b' ') => {
+            DiffRowKind::Context => {
                 let old = old_no.to_string();
                 let new = new_no.to_string();
                 old_no += 1;
                 new_no += 1;
-                (" ", diff_row_body(line), old, new, None, c.text_faint)
+                (" ", old, new, None, c.text_faint)
             }
-            _ => (" ", diff_row_body(line), String::new(), String::new(), None, c.text_faint),
+            _ => (" ", String::new(), String::new(), None, c.text_faint),
         };
         let mut r = row().key(format!("{key}-l{n}")).w_full().min_h(17.0).px(6.0).py(1.0);
         if let Some(tint) = tint {
@@ -526,10 +564,9 @@ fn diff_block(diff: &str, k: &Kit, key: &str, title: Option<&str>) -> El {
         r = r.child(row().w(24.0).justify_end().pr(6.0)
             .child(text(new_label).font(k.ty.small).color(c.text_faint)));
         r = r.child(row().w(12.0).child(text(sign.to_string()).font(k.ty.mono).color(sign_color)));
-        r = r.child(text(body.to_string()).font(k.ty.mono)
+        r = r.child(text(body).font(k.ty.mono)
             .color(if tint.is_some() { c.text_base } else { c.text_muted }).wrap().w_full());
         rows = rows.child(r);
-        n += 1;
     }
     let label = title.unwrap_or("Diff");
     let badge = |value: String, tint: rune::Color, fg: rune::Color| {
@@ -1633,7 +1670,7 @@ pub fn settings_page(s: &Rivo, k: &Kit, inset: f32) -> El {
 
 #[cfg(test)]
 mod tests {
-    use super::diff_row_body;
+    use super::{DiffRowKind, diff_row_body, diff_rows, is_file_header, parse_hunk};
 
     #[test]
     fn diff_rows_keep_unicode_text_whole() {
@@ -1643,5 +1680,25 @@ mod tests {
         assert_eq!(diff_row_body("-removed"), "removed");
         assert_eq!(diff_row_body(" context"), "context");
         assert_eq!(diff_row_body("\\ No newline at end of file"), " No newline at end of file");
+    }
+
+    #[test]
+    fn hunk_headers_report_ranges() {
+        assert_eq!(parse_hunk("@@ -1,3 +4,5 @@"), Some((1, 3, 4, 5)));
+        assert_eq!(parse_hunk("@@ -1 +1 @@"), Some((1, 1, 1, 1)));
+        assert_eq!(parse_hunk("@@ -1,0 +1,3 @@"), Some((1, 0, 1, 3)));
+    }
+
+    #[test]
+    fn header_pairs_inside_a_hunk_are_content() {
+        assert!(!is_file_header("--- old", Some(&"+++ new"), true));
+        assert!(is_file_header("--- a/f", Some(&"+++ b/f"), false));
+
+        let diff = "--- a/example\n+++ b/example\n@@ -1,2 +1,2 @@\n--- old\n+++ new\n next\n";
+        let rows = diff_rows(diff);
+        assert_eq!(rows.iter().filter(|(k, _)| *k == DiffRowKind::Header).count(), 2, "{rows:?}");
+        assert!(rows.iter().any(|(k, b)| *k == DiffRowKind::Removed && b == "-- old"), "{rows:?}");
+        assert!(rows.iter().any(|(k, b)| *k == DiffRowKind::Added && b == "++ new"), "{rows:?}");
+        assert!(rows.iter().any(|(k, b)| *k == DiffRowKind::Context && b == "next"), "{rows:?}");
     }
 }
