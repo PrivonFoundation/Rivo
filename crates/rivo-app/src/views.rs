@@ -35,6 +35,10 @@ static CHECK: Icon = Icon {
     name: "rivo-check", view: 16.0,
     body: r#"<path d="M3 8.5L6.5 12L13 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
+static FILE: Icon = Icon {
+    name: "rivo-file", view: 16.0,
+    body: r#"<path d="M4 2h5l3 3v8.5H4z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/><path d="M9 2v3h3" stroke="currentColor" stroke-width="1.2" fill="none"/>"#,
+};
 static RUNNING: Icon = Icon {
     name: "rivo-running", view: 16.0,
     body: r#"<circle cx="8" cy="8" r="3.5" fill="currentColor"/>"#,
@@ -293,24 +297,48 @@ fn tool_card(call: &ToolCall, k: &Kit) -> El {
         }
         Err(_) => call.arguments.clone(),
     };
+    let diff = call.diff.as_ref().filter(|d| !d.is_empty());
+    let title = diff.map(|_| diff_title(call));
+    // A diff says more than the raw JSON arguments, so show the file instead.
+    let detail = title.clone().unwrap_or_else(|| args.clone());
     let header = row().gap(7.0).center_y()
         .child(if call.finished { icon(&CHECK, 13.0) } else { icon(&RUNNING, 13.0) }.color(tone))
         .child(text(call.name.clone()).font(k.ty.ui_medium).color(c.text_base))
         .child(text(status).font(k.ty.small).color(tone))
         .grow(1.0);
     let mut body = col().key(format!("tool-{}", call.id)).w_full().radius(k.radius.md)
-        .border(1.0, c.border_weak).fill(c.layer_01).padding(10.0).gap(7.0)
+        .border(1.0, if diff.is_some() { c.border_strong } else { c.border_weak })
+        .fill(c.layer_01).padding(10.0).gap(7.0)
         .child(header)
-        .child(text(args).font(k.ty.mono).color(c.text_muted).wrap().selectable(true));
+        .child(text(detail).font(k.ty.mono).color(if diff.is_some() { c.text_base } else { c.text_muted }).wrap().selectable(true));
+    if let Some(diff) = diff {
+        body = body.child(diff_block(diff, k, &format!("tool-diff-{}", call.id), title.as_deref()));
+    }
     if let Some(result) = &call.result {
         body = body.child(
-            el().key(format!("tool-result-{}", call.id)).w_full().max_h(130.0)
-                .padding(8.0).radius(k.radius.sm).fill(c.layer_02)
+            el().key(format!("tool-result-{}", call.id)).w_full().max_h(60.0)
+                .padding(6.0).radius(k.radius.sm).fill(c.layer_02)
                 .scroll(rune::ScrollSpec { stick_bottom: true })
-                .child(text(result.clone()).font(k.ty.mono).color(if call.ok { c.text_base } else { c.danger.fg }).wrap().selectable(true)),
+                .child(text(result.clone()).font(k.ty.small).color(if call.ok { c.text_muted } else { c.danger.fg }).wrap().selectable(true)),
         );
     }
     body
+}
+
+/// Short label for a tool card that carries a diff.
+fn diff_title(call: &ToolCall) -> String {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&call.arguments) {
+        if let Some(raw) = v.get("path").or_else(|| v.get("to")).and_then(serde_json::Value::as_str) {
+            return raw.to_string();
+        }
+        if let Some(patch) = v.get("patch").and_then(serde_json::Value::as_str) {
+            let n = patch.lines().filter(|l| {
+                l.starts_with("*** Add File:") || l.starts_with("*** Update File:") || l.starts_with("*** Delete File:")
+            }).count();
+            return format!("{n} files");
+        }
+    }
+    call.name.clone()
 }
 
 fn fmt_json(v: &serde_json::Value, depth: usize, out: &mut String) {
@@ -409,81 +437,156 @@ fn code_block(lang: Option<&str>, code: &str, k: &Kit, key: &str) -> El {
     frame.child(lines)
 }
 
-fn parse_hunk(line: &str) -> Option<(usize, usize)> {
-    let old = line.split('-').nth(1)?
-        .split(|c: char| !c.is_ascii_digit()).find(|s| !s.is_empty())?.parse().ok()?;
-    let new = line.split('+').nth(1)?
-        .split(|c: char| !c.is_ascii_digit()).find(|s| !s.is_empty())?.parse().ok()?;
-    Some((old, new))
+/// Strip a recognized ASCII diff marker. Other rows (including Unicode-leading
+/// text) are returned whole so slicing never lands inside a UTF-8 character.
+fn diff_row_body(line: &str) -> &str {
+    match line.as_bytes().first() {
+        Some(b'+' | b'-' | b' ' | b'\\') => &line[1..],
+        _ => line,
+    }
 }
 
-fn diff_block(diff: &str, k: &Kit, key: &str) -> El {
+/// Parse `@@ -old_start,old_count +new_start,new_count @@`.
+fn parse_hunk(line: &str) -> Option<(usize, usize, usize, usize)> {
+    let mut fields = line.split_whitespace();
+    let old = fields.find(|f| f.starts_with('-'))?;
+    let new = fields.find(|f| f.starts_with('+'))?;
+    let parse = |field: &str| -> Option<(usize, usize)> {
+        let mut parts = field[1..].split(',');
+        let start = parts.next()?.parse().ok()?;
+        let count = parts.next().and_then(|v| v.parse().ok()).unwrap_or(1);
+        Some((start, count))
+    };
+    let (old_start, old_count) = parse(old)?;
+    let (new_start, new_count) = parse(new)?;
+    Some((old_start, old_count, new_start, new_count))
+}
+
+/// A `--- ` / `+++ ` pair is a file header only outside a hunk. Inside a hunk
+/// those rows are ordinary removed/added content.
+fn is_file_header(line: &str, next: Option<&&str>, hunk_active: bool) -> bool {
+    !hunk_active && line.starts_with("--- ") && next.is_some_and(|n| n.starts_with("+++ "))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiffRowKind { Header, Hunk, Added, Removed, Context, Other }
+
+/// Classify diff rows before they reach the UI. Hunk lengths are tracked so a
+/// `--- old` / `+++ new` pair *inside* a hunk stays content, not a file header.
+fn diff_rows(diff: &str) -> Vec<(DiffRowKind, String)> {
+    let mut out = Vec::new();
+    let mut lines = diff.lines().peekable();
+    let mut old_left = 0usize;
+    let mut new_left = 0usize;
+    while let Some(raw) = lines.next() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if is_file_header(line, lines.peek(), old_left > 0 || new_left > 0) {
+            let plus_raw = lines.next().unwrap();
+            let plus = plus_raw.strip_suffix('\r').unwrap_or(plus_raw);
+            out.push((DiffRowKind::Header, line.to_string()));
+            out.push((DiffRowKind::Header, plus.to_string()));
+            old_left = 0;
+            new_left = 0;
+            continue;
+        }
+        if line.starts_with("@@") {
+            if let Some((_, old_count, _, new_count)) = parse_hunk(line) {
+                old_left = old_count;
+                new_left = new_count;
+            }
+            out.push((DiffRowKind::Hunk, line.to_string()));
+            continue;
+        }
+        let kind = match line.as_bytes().first() {
+            Some(b'+') => { new_left = new_left.saturating_sub(1); DiffRowKind::Added }
+            Some(b'-') => { old_left = old_left.saturating_sub(1); DiffRowKind::Removed }
+            Some(b' ') => {
+                old_left = old_left.saturating_sub(1);
+                new_left = new_left.saturating_sub(1);
+                DiffRowKind::Context
+            }
+            _ => DiffRowKind::Other,
+        };
+        out.push((kind, diff_row_body(line).to_string()));
+    }
+    out
+}
+
+fn diff_block(diff: &str, k: &Kit, key: &str, title: Option<&str>) -> El {
     let c = &k.c;
     let mut old_no = 1usize;
     let mut new_no = 1usize;
     let mut added = 0usize;
     let mut removed = 0usize;
     let mut rows = col().w_full();
-    for (n, line) in diff.lines().enumerate() {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        if line.starts_with("@@") {
-            if let Some((old, new)) = parse_hunk(line) {
+    for (n, (kind, body)) in diff_rows(diff).into_iter().enumerate() {
+        if matches!(kind, DiffRowKind::Header | DiffRowKind::Hunk) {
+            if kind == DiffRowKind::Header {
+                old_no = 1;
+                new_no = 1;
+            } else if let Some((old, _, new, _)) = parse_hunk(&body) {
                 old_no = old;
                 new_no = new;
             }
-            rows = rows.child(row().key(format!("{key}-h{n}")).w_full().px(8.0).py(3.0)
-                .child(text(line).font(k.ty.small).color(c.text_muted)));
+            rows = rows.child(row().key(format!("{key}-h{n}")).w_full().px(8.0).py(2.0)
+                .child(text(body).font(k.ty.small)
+                    .color(if kind == DiffRowKind::Hunk { c.text_accent } else { c.text_faint })));
             continue;
         }
-        if line.starts_with("---") || line.starts_with("+++") || line.starts_with("diff ") || line.starts_with("index ") {
-            rows = rows.child(row().key(format!("{key}-h{n}")).w_full().px(8.0).py(3.0)
-                .child(text(line).font(k.ty.small).color(c.text_muted)));
-            continue;
-        }
-        let (old_label, new_label, tint) = match line.as_bytes().first() {
-            Some(b'+') => {
+        let (sign, old_label, new_label, tint, sign_color) = match kind {
+            DiffRowKind::Added => {
                 added += 1;
                 let label = new_no.to_string();
                 new_no += 1;
-                (String::new(), label, Some(c.success.fg.alpha(0.14)))
+                ("+", String::new(), label, Some(c.success.fg.alpha(0.17)), c.success.fg)
             }
-            Some(b'-') => {
+            DiffRowKind::Removed => {
                 removed += 1;
                 let label = old_no.to_string();
                 old_no += 1;
-                (label, String::new(), Some(c.danger.fg.alpha(0.14)))
+                ("−", label, String::new(), Some(c.danger.fg.alpha(0.17)), c.danger.fg)
             }
-            Some(b'\\') => (String::new(), String::new(), None),
-            _ => {
+            DiffRowKind::Context => {
                 let old = old_no.to_string();
                 let new = new_no.to_string();
                 old_no += 1;
                 new_no += 1;
-                (old, new, None)
+                (" ", old, new, None, c.text_faint)
             }
+            _ => (" ", String::new(), String::new(), None, c.text_faint),
         };
-        let shown = if line.is_empty() { " " } else { line };
-        let mut r = row().key(format!("{key}-l{n}")).w_full().px(6.0).py(1.0);
+        let mut r = row().key(format!("{key}-l{n}")).w_full().min_h(17.0).px(6.0).py(1.0);
         if let Some(tint) = tint {
             r = r.fill(tint);
         }
-        r = r.child(row().w(34.0).justify_end().pr(6.0)
+        r = r.child(row().w(24.0).justify_end().pr(6.0)
             .child(text(old_label).font(k.ty.small).color(c.text_faint)));
-        r = r.child(row().w(34.0).justify_end().pr(6.0)
+        r = r.child(row().w(24.0).justify_end().pr(6.0)
             .child(text(new_label).font(k.ty.small).color(c.text_faint)));
-        r = r.child(text(shown).font(k.ty.mono).color(c.text_base).wrap().w_full());
+        r = r.child(row().w(12.0).child(text(sign.to_string()).font(k.ty.mono).color(sign_color)));
+        r = r.child(text(body).font(k.ty.mono)
+            .color(if tint.is_some() { c.text_base } else { c.text_muted }).wrap().w_full());
         rows = rows.child(r);
     }
+    let label = title.unwrap_or("Diff");
+    let badge = |value: String, tint: rune::Color, fg: rune::Color| {
+        row().padding(3.0).radius(k.radius.sm).fill(tint)
+            .child(text(value).font(k.ty.small_medium).color(fg))
+    };
     let summary = row().w_full().justify_between().center_y()
-        .child(text("Diff").font(k.ty.small_medium).color(c.text_muted))
-        .child(row().gap(8.0)
-            .child(text(format!("+{added}")).font(k.ty.small_medium).color(c.success.fg))
-            .child(text(format!("−{removed}")).font(k.ty.small_medium).color(c.danger.fg)));
+        .child(row().gap(7.0).center_y()
+            .child(icon(&FILE, 12.0).color(c.text_accent))
+            .child(text(label.to_string()).font(k.ty.ui_compact).color(c.text_base).truncate()))
+        .child(row().gap(6.0).center_y()
+            .child(badge(format!("+{added}"), c.success.fg.alpha(0.18), c.success.fg))
+            .child(badge(format!("−{removed}"), c.danger.fg.alpha(0.18), c.danger.fg)));
     col().key(key.to_string()).w_full().max_w(760.0)
-        .radius(k.radius.md).border(1.0, c.border_weak).fill(c.layer_02)
-        .padding(10.0).gap(6.0)
+        .radius(k.radius.md).border(1.0, c.border_strong).fill(c.layer_02)
+        .padding(10.0).gap(8.0)
         .child(summary)
-        .child(rows)
+        .child(el().key(format!("{key}-rule")).w_full().h(1.0).fill(c.border_weak).a11y_hidden())
+        .child(el().key(format!("{key}-rows")).w_full().max_h(230.0).min_h(0.0)
+            .scroll(rune::ScrollSpec { stick_bottom: false }).child(rows))
 }
 
 fn message(m: &Message, k: &Kit, streaming: bool, i: usize) -> El {
@@ -497,7 +600,7 @@ fn message(m: &Message, k: &Kit, streaming: bool, i: usize) -> El {
                     Segment::Prose(text) => el().key(key).child(Markdown::new(text)
                         .streaming(streaming).reveal(if streaming { 0.12 } else { 0.0 }).selectable(true).build(k)),
                     Segment::Code { lang, code } => code_block(lang.as_deref(), &code, k, &key),
-                    Segment::Diff(diff) => diff_block(&diff, k, &key),
+                    Segment::Diff(diff) => diff_block(&diff, k, &key, None),
                 });
             }
         }
@@ -1563,4 +1666,39 @@ pub fn settings_page(s: &Rivo, k: &Kit, inset: f32) -> El {
                 .child(footer)));
 
     rune_kit::root(body, layer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DiffRowKind, diff_row_body, diff_rows, is_file_header, parse_hunk};
+
+    #[test]
+    fn diff_rows_keep_unicode_text_whole() {
+        let unicode = "… o linie care începe cu Unicode";
+        assert_eq!(diff_row_body(unicode), unicode);
+        assert_eq!(diff_row_body("+added"), "added");
+        assert_eq!(diff_row_body("-removed"), "removed");
+        assert_eq!(diff_row_body(" context"), "context");
+        assert_eq!(diff_row_body("\\ No newline at end of file"), " No newline at end of file");
+    }
+
+    #[test]
+    fn hunk_headers_report_ranges() {
+        assert_eq!(parse_hunk("@@ -1,3 +4,5 @@"), Some((1, 3, 4, 5)));
+        assert_eq!(parse_hunk("@@ -1 +1 @@"), Some((1, 1, 1, 1)));
+        assert_eq!(parse_hunk("@@ -1,0 +1,3 @@"), Some((1, 0, 1, 3)));
+    }
+
+    #[test]
+    fn header_pairs_inside_a_hunk_are_content() {
+        assert!(!is_file_header("--- old", Some(&"+++ new"), true));
+        assert!(is_file_header("--- a/f", Some(&"+++ b/f"), false));
+
+        let diff = "--- a/example\n+++ b/example\n@@ -1,2 +1,2 @@\n--- old\n+++ new\n next\n";
+        let rows = diff_rows(diff);
+        assert_eq!(rows.iter().filter(|(k, _)| *k == DiffRowKind::Header).count(), 2, "{rows:?}");
+        assert!(rows.iter().any(|(k, b)| *k == DiffRowKind::Removed && b == "-- old"), "{rows:?}");
+        assert!(rows.iter().any(|(k, b)| *k == DiffRowKind::Added && b == "++ new"), "{rows:?}");
+        assert!(rows.iter().any(|(k, b)| *k == DiffRowKind::Context && b == "next"), "{rows:?}");
+    }
 }

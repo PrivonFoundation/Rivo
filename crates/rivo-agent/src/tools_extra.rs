@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+use crate::diff::unified_diff;
 use crate::tools::{Tool, ToolContext, arg_str, collect_files, command_parts, git, glob_match, safe_path, truncate};
 
 /// Session plan shared by `todo_write`, `todo_read` and `todo_clear` (across turns).
@@ -172,8 +173,15 @@ fn copy_tree(from: &Path, to: &Path, root: &Path) -> Result<(), String> {
     for entry in fs::read_dir(from).map_err(|e| e.to_string())?.flatten() {
         let src = entry.path();
         let dst = to.join(entry.file_name());
-        if src.is_dir() { copy_tree(&src, &dst, root)?; }
-        else { fs::copy(&src, &dst).map_err(|e| e.to_string())?; }
+        let meta = fs::symlink_metadata(&src).map_err(|e| e.to_string())?;
+        // Never follow symlinks: copying one would pull external contents into
+        // the workspace and into the transcript diff.
+        if meta.file_type().is_symlink() { continue; }
+        if meta.is_dir() {
+            copy_tree(&src, &dst, root)?;
+        } else if meta.is_file() {
+            fs::copy(&src, &dst).map_err(|e| e.to_string())?;
+        }
     }
     Ok(())
 }
@@ -414,62 +422,6 @@ impl Tool for DiffFiles {
         let bl: Vec<String> = tb.lines().map(str::to_owned).collect();
         Ok(truncate(unified_diff(&al, &bl, &rel(ctx, &a), &rel(ctx, &b)), 16000))
     }
-}
-
-fn unified_diff(a: &[String], b: &[String], name_a: &str, name_b: &str) -> String {
-    let ops = if a.len() * b.len() <= 100_000 { lcs_diff(a, b) } else { naive_diff(a, b) };
-    let changed: Vec<usize> = ops.iter().enumerate().filter(|(_, (c, _, _))| *c != ' ').map(|(i, _)| i).collect();
-    if changed.is_empty() { return "(files are identical)".into(); }
-    let mut out = format!("--- {name_a}\n+++ {name_b}\n");
-    let mut groups: Vec<(usize, usize)> = Vec::new();
-    for &idx in &changed {
-        if let Some(last) = groups.last_mut() {
-            if idx <= last.1 + 4 { last.1 = idx; continue; }
-        }
-        groups.push((idx, idx));
-    }
-    for (first, last) in groups {
-        let start = first.saturating_sub(2);
-        let end = (last + 3).min(ops.len());
-        let old_before = ops[..start].iter().filter(|(c, _, _)| *c != '+').count();
-        let new_before = ops[..start].iter().filter(|(c, _, _)| *c != '-').count();
-        let old_count = ops[start..end].iter().filter(|(c, _, _)| *c != '+').count();
-        let new_count = ops[start..end].iter().filter(|(c, _, _)| *c != '-').count();
-        out.push_str(&format!("@@ -{},{} +{},{} @@\n", old_before + 1, old_count, new_before + 1, new_count));
-        for (c, _, text) in &ops[start..end] { out.push_str(&format!("{c}{text}\n")); }
-    }
-    out
-}
-
-fn lcs_diff(a: &[String], b: &[String]) -> Vec<(char, usize, usize)> {
-    let (n, m) = (a.len(), b.len());
-    let mut dp = vec![vec![0usize; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            dp[i][j] = if a[i] == b[j] { dp[i + 1][j + 1] + 1 } else { dp[i + 1][j].max(dp[i][j + 1]) };
-        }
-    }
-    let (mut i, mut j) = (0usize, 0usize);
-    let mut ops = Vec::new();
-    while i < n && j < m {
-        if a[i] == b[j] { ops.push((' ', i, j)); i += 1; j += 1; }
-        else if dp[i + 1][j] >= dp[i][j + 1] { ops.push(('-', i, j)); i += 1; }
-        else { ops.push(('+', i, j)); j += 1; }
-    }
-    while i < n { ops.push(('-', i, j)); i += 1; }
-    while j < m { ops.push(('+', i, j)); j += 1; }
-    ops
-}
-
-fn naive_diff(a: &[String], b: &[String]) -> Vec<(char, usize, usize)> {
-    let mut ops = Vec::new();
-    let shared = a.len().min(b.len());
-    for i in 0..shared {
-        if a[i] == b[i] { ops.push((' ', i, i)); } else { ops.push(('-', i, i)); ops.push(('+', i, i)); }
-    }
-    for i in shared..a.len() { ops.push(('-', i, shared)); }
-    for j in shared..b.len() { ops.push(('+', shared, j)); }
-    ops
 }
 
 // ── Search & discovery ────────────────────────────────────────────────────────

@@ -23,11 +23,14 @@ pub struct ToolCall {
     pub ok: bool,
     pub finished: bool,
     pub approval: Option<String>,
+    /// Unified diff of the file change, captured by the engine before/after execution.
+    #[serde(default, skip_serializing)]
+    pub diff: Option<String>,
 }
 
 impl ToolCall {
     pub fn new(id: String, name: String, arguments: String) -> Self {
-        Self { id, name, arguments, result: None, ok: true, finished: false, approval: None }
+        Self { id, name, arguments, result: None, ok: true, finished: false, approval: None, diff: None }
     }
 }
 
@@ -142,7 +145,7 @@ pub enum EventKind {
     /// The model asked for a tool call.
     ToolStarted(ToolCall),
     /// A tool finished; `result` is truncated for display.
-    ToolFinished { id: String, result: String, ok: bool },
+    ToolFinished { id: String, result: String, ok: bool, diff: Option<String> },
     /// The current turn is complete.
     Done,
     /// Something failed.

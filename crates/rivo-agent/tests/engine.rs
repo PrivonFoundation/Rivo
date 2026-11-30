@@ -43,6 +43,38 @@ fn a_mock_turn_calls_a_tool_and_finishes() {
 }
 
 #[test]
+fn file_edits_carry_a_unified_diff() {
+    let dir = std::env::temp_dir().join(format!("rivo-diff-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let input = ChatInput {
+        messages: vec![Message::new(Role::User, "create `notes.md` with a short note")],
+        cwd: dir.clone(),
+    };
+    let (tx, rx) = mpsc::channel();
+    rivo_agent::engine::spawn(
+        "s-diff".into(),
+        1,
+        Arc::new(AtomicBool::new(false)),
+        input,
+        run_config(ProviderConfig::mock()),
+        tx,
+    )
+    .join()
+    .unwrap();
+
+    let events: Vec<_> = rx.try_iter().collect();
+    let diff = events.iter().find_map(|e| match &e.kind {
+        EventKind::ToolFinished { diff: Some(d), .. } => Some(d.clone()),
+        _ => None,
+    });
+    let diff = diff.expect("write_file should report a diff: {events:?}");
+    assert!(diff.contains("--- a/notes.md"), "{diff}");
+    assert!(diff.contains("+This file was written by the agent"), "{diff}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn errors_are_reported_when_no_api_key_is_set() {
     let config = ProviderConfig::custom("https://api.openai.com/v1".into(), String::new(), "gpt-4o-mini".into());
     let input = ChatInput {

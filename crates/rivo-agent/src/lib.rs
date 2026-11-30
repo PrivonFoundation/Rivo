@@ -4,6 +4,7 @@
 pub mod catalog;
 pub mod checkpoint;
 pub mod context;
+pub mod diff;
 pub mod engine;
 pub mod info;
 pub mod local;
