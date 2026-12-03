@@ -118,7 +118,12 @@ fi
 "$BUILD_TOOLS/d8"   --lib "$ANDROID_JAR"   --min-api 26   --output "$OUT/dex"   "${D8_INPUTS[@]}"
 
 echo "Packaging APK..."
-"$BUILD_TOOLS/aapt2" link   -I "$ANDROID_JAR"   --manifest "$ROOT/$EXAMPLE_DIR/AndroidManifest.xml"   -o "$OUT/unaligned.apk"
+echo "Packaging launcher icon..."
+mkdir -p "$OUT/res/drawable"
+cp "$ROOT/assets/rivo-avatar.png" "$OUT/res/drawable/ic_launcher.png"
+"$BUILD_TOOLS/aapt2" compile --dir "$OUT/res" -o "$OUT/res.zip"
+
+"$BUILD_TOOLS/aapt2" link   -I "$ANDROID_JAR"   --manifest "$ROOT/$EXAMPLE_DIR/AndroidManifest.xml"   -R "$OUT/res.zip"   -o "$OUT/unaligned.apk"
 
 cp "$OUT/dex/classes.dex" "$OUT/apk/classes.dex"
 cp "$SO_PATH" "$OUT/apk/lib/$ABI/lib${LIB_STEM}.so"
