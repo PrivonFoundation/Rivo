@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/rivo-agent", "crates/rivo-app"]
+members = ["crates/rivo-agent", "crates/rivo-app", "crates/rivo-android"]
 exclude = ["vendor/rune"]
 
 # Rune patches three published crates. A dependency's `[patch]` does not apply to the
@@ -8,9 +8,13 @@ exclude = ["vendor/rune"]
 # See the note in Rune's root Cargo.toml.
 [patch.crates-io]
 wgpu-hal = { path = "vendor/rune/vendor/wgpu-hal" }
+naga = { path = "vendor/rune/vendor/naga" }
 winit = { path = "vendor/rune/vendor/winit" }
+sctk-adwaita = { path = "vendor/rune/vendor/sctk-adwaita" }
 parley_engine = { path = "vendor/rune/vendor/parley_engine" }
 accesskit_windows = { path = "vendor/rune/vendor/accesskit_windows" }
+accesskit_atspi_common = { path = "vendor/rune/vendor/accesskit_atspi_common" }
+accesskit_unix = { path = "vendor/rune/vendor/accesskit_unix" }
 accesskit_macos = { path = "vendor/rune/vendor/accesskit_macos" }
 
 [workspace.package]
