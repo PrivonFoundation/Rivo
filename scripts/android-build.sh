@@ -75,6 +75,10 @@ export "CC_${TARGET_ENV}=$CC_PATH"
 export "AR_${TARGET_ENV}=$AR_PATH"
 export "CARGO_TARGET_${TARGET_UPPER}_LINKER=$CC_PATH"
 
+# Android 15+ (API 35+, including Android 16) requires 16 KB page-size
+# alignment for native libraries. NDK builds default to 4 KB otherwise.
+export RUSTFLAGS="${RUSTFLAGS:-} -Clink-arg=-Wl,-z,max-page-size=16384"
+
 PKG="$(awk -F'"' '/^name[[:space:]]*=/{print $2; exit}' "$ROOT/$EXAMPLE_DIR/Cargo.toml")"
 LIB_STEM="${PKG//-/_}"
 

@@ -68,32 +68,3 @@ jobs:
         with:
           name: rivo-android-${{ matrix.abi }}
           path: target/android/rivo-android/${{ matrix.abi }}/*.apk
-
-  crash-log:
-    name: Capture startup log on emulator
-    needs: apk
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: rivo-android-x86_64
-          path: /tmp/rivo-apk
-
-      - uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 30
-          arch: x86_64
-          profile: pixel_2
-          script: |
-            adb install -r /tmp/rivo-apk/rivo-android-x86_64.apk
-            adb shell am start -n io.rivo.mobile/dev.rune.RuneActivity
-            sleep 15
-            adb logcat -d -s Rune AndroidRuntime:* > /tmp/rivo-startup.txt || true
-            cat /tmp/rivo-startup.txt
-
-      - name: Upload startup log
-        uses: actions/upload-artifact@v4
-        with:
-          name: rivo-android-startup-log
-          path: /tmp/rivo-startup.txt
