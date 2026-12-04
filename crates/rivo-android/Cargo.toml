@@ -8,6 +8,6 @@ license.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-rune = { path = "../../vendor/rune/crates/rune", default-features = true }
+rune = { path = "../../vendor/rune/crates/rune", default-features = false, features = ["embedded-fonts", "accessibility", "svg", "png"] }
 serde_json = "1"
 ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }

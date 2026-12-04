@@ -17,9 +17,17 @@ env:
 
 jobs:
   apk:
-    name: Build signed debug APK (arm64)
+    name: Build signed debug APK (${{ matrix.abi }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            target: aarch64-linux-android
+          - abi: x86_64
+            target: x86_64-linux-android
     steps:
       - uses: actions/checkout@v5
         with:
@@ -28,11 +36,11 @@ jobs:
       - name: Rust toolchain
         run: |
           rustup toolchain install
-          rustup target add aarch64-linux-android
+          rustup target add ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: android-client-arm64
+          shared-key: android-client-${{ matrix.abi }}
           cache-on-failure: true
 
       - name: Configure Android NDK toolchain
@@ -40,21 +48,52 @@ jobs:
         run: |
           set -euo pipefail
           ndk_bin="${ANDROID_NDK_LATEST_HOME:?ANDROID_NDK_LATEST_HOME is not set}/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          cc_path=$(ls -1 "${ndk_bin}/aarch64-linux-android"*-clang | sort -V | tail -n 1)
+          cc_path=$(ls -1 "${ndk_bin}/${{ matrix.target }}"*-clang | sort -V | tail -n 1)
           if [ ! -x "${cc_path}" ]; then
-            echo "Android NDK clang not found for aarch64-linux-android" >&2
+            echo "Android NDK clang not found for ${{ matrix.target }}" >&2
             exit 1
           fi
-          echo "CC_aarch64_linux_android=${cc_path}" >> "$GITHUB_ENV"
-          echo "AR_aarch64_linux_android=${ndk_bin}/llvm-ar" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=${cc_path}" >> "$GITHUB_ENV"
+          env_name=$(printf '%s' "${{ matrix.target }}" | tr '-' '_')
+          echo "CC_${env_name}=${cc_path}" >> "$GITHUB_ENV"
+          echo "AR_${env_name}=${ndk_bin}/llvm-ar" >> "$GITHUB_ENV"
+          upper=$(printf '%s' "$env_name" | tr '[:lower:]' '[:upper:]')
+          echo "CARGO_TARGET_${upper}_LINKER=${cc_path}" >> "$GITHUB_ENV"
 
       - name: Build signed debug APK
         shell: bash
-        run: bash scripts/android-build.sh --build-only --abi arm64-v8a
+        run: bash scripts/android-build.sh --build-only --abi ${{ matrix.abi }}
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: rivo-android-arm64
-          path: target/android/rivo-android/arm64-v8a/*.apk
+          name: rivo-android-${{ matrix.abi }}
+          path: target/android/rivo-android/${{ matrix.abi }}/*.apk
+
+  crash-log:
+    name: Capture startup log on emulator
+    needs: apk
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rivo-android-x86_64
+          path: /tmp/rivo-apk
+
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          arch: x86_64
+          profile: pixel_2
+          script: |
+            adb install -r /tmp/rivo-apk/rivo-android-x86_64.apk
+            adb shell am start -n io.rivo.mobile/dev.rune.RuneActivity
+            sleep 15
+            adb logcat -d -s Rune AndroidRuntime:* > /tmp/rivo-startup.txt || true
+            cat /tmp/rivo-startup.txt
+
+      - name: Upload startup log
+        uses: actions/upload-artifact@v4
+        with:
+          name: rivo-android-startup-log
+          path: /tmp/rivo-startup.txt

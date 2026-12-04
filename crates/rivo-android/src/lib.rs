@@ -293,3 +293,38 @@ pub fn start() {
 }
 
 rune::android_main!(start);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn pair_screen_renders_without_panicking() {
+        let mut rt = Runtime::new(Phone::default(), view, (360.0, 800.0), Env::new(true, 3.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn session_screen_renders_without_panicking() {
+        let mut phone = Phone::default();
+        {
+            let mut shared = phone.shared.lock().unwrap();
+            shared.token = "token".into();
+            shared.active = "s1".into();
+        }
+        phone.paired = true;
+        phone.title = "Demo session".into();
+        phone.sessions.push(SessionChip { id: "s1".into(), title: "Demo session".into(), busy: false });
+        phone.lines.push(ChatLine { role: "user".into(), text: "Hello".into(), tool: None });
+        phone.lines.push(ChatLine {
+            role: "assistant".into(),
+            text: "Working on it".into(),
+            tool: Some("write_file".into()),
+        });
+        let mut rt = Runtime::new(phone, view, (360.0, 800.0), Env::new(true, 3.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+    }
+}
