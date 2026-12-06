@@ -139,7 +139,8 @@ fi
 echo "Packaging APK..."
 echo "Packaging launcher icon..."
 mkdir -p "$OUT/res/drawable"
-cp "$ROOT/assets/rivo-avatar.png" "$OUT/res/drawable/ic_launcher.png"
+# The official Rivo mark: the 1024px R on its black tile, not the small avatar.
+cp "$ROOT/assets/rivo-logo.png" "$OUT/res/drawable/ic_launcher.png"
 "$BUILD_TOOLS/aapt2" compile --dir "$OUT/res" -o "$OUT/res.zip"
 
 "$BUILD_TOOLS/aapt2" link   -I "$ANDROID_JAR"   --manifest "$ROOT/$EXAMPLE_DIR/AndroidManifest.xml"   -R "$OUT/res.zip"   -o "$OUT/unaligned.apk"
