@@ -100,11 +100,17 @@ jobs:
             adb logcat -c
             adb shell am start -W -n io.rivo.mobile/dev.rune.RuneActivity
             sleep 25
-            echo "--- pid: $(adb shell pidof io.rivo.mobile || echo none)"
+            pid=$(adb shell pidof io.rivo.mobile | tr -d '\r')
+            echo "--- pid: ${pid:-none}"
+            adb shell dumpsys activity activities | grep -E "mResumedActivity|io.rivo.mobile" | head -5 || true
             adb logcat -d -v threadtime > /tmp/rivo-logcat.txt
             adb shell ls -l /data/tombstones 2>/dev/null | tail -5 || true
             echo "--- crash-related lines ---"
             grep -E "Rune|AndroidRuntime|DEBUG|libc|FATAL|rivo" /tmp/rivo-logcat.txt | tail -220 || true
+            if [ -z "${pid:-}" ]; then
+              echo "::error::Rivo crashed or exited after launch"
+              exit 1
+            fi
 
       - name: Upload logcat
         if: always()

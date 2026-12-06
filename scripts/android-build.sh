@@ -102,24 +102,39 @@ OUT="$ROOT/target/android/$PKG/$ABI"
 rm -rf "$OUT"
 mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/apk/lib/$ABI"
 
+# `-include-runtime` packs kotlin-stdlib into classes.jar. Android ships no Kotlin runtime of
+# its own, so without it RuneActivity dies in onCreate with
+# java.lang.NoClassDefFoundError: kotlin/jvm/internal/Intrinsics.
 echo "Compiling Kotlin host (dev.rune)..."
-kotlinc   -cp "$ANDROID_JAR"   -jvm-target 11   -d "$OUT/classes.jar"   "$RUNE_ROOT"/crates/rune/android/src/main/java/dev/rune/*.kt
-
-KOTLIN_STDLIB=""
-KOTLINC_BIN="$(command -v kotlinc)"
-KOTLIN_HOME="$(cd "$(dirname "$KOTLINC_BIN")/.." && pwd)"
-if [ -f "$KOTLIN_HOME/lib/kotlin-stdlib.jar" ]; then
-  KOTLIN_STDLIB="$KOTLIN_HOME/lib/kotlin-stdlib.jar"
-elif [ -f "$KOTLIN_HOME/libexec/lib/kotlin-stdlib.jar" ]; then
-  KOTLIN_STDLIB="$KOTLIN_HOME/libexec/lib/kotlin-stdlib.jar"
-fi
+kotlinc -cp "$ANDROID_JAR" -jvm-target 11 -include-runtime -d "$OUT/classes.jar" "$RUNE_ROOT"/crates/rune/android/src/main/java/dev/rune/*.kt
 
 D8_INPUTS=("$OUT/classes.jar")
-if [ -n "$KOTLIN_STDLIB" ]; then
+if ! unzip -l "$OUT/classes.jar" | grep -q "kotlin/jvm/internal/Intrinsics.class"; then
+  echo "kotlinc did not pack the Kotlin runtime; looking for kotlin-stdlib.jar" >&2
+  KOTLIN_HOME="$(cd "$(dirname "$(readlink -f "$(command -v kotlinc)")")/.." && pwd)"
+  KOTLIN_STDLIB=""
+  for candidate in \
+    "$KOTLIN_HOME/lib/kotlin-stdlib.jar" \
+    "$KOTLIN_HOME/libexec/lib/kotlin-stdlib.jar"; do
+    if [ -f "$candidate" ]; then
+      KOTLIN_STDLIB="$candidate"
+      break
+    fi
+  done
+  if [ -z "$KOTLIN_STDLIB" ]; then
+    echo "kotlin-stdlib.jar not found under $KOTLIN_HOME" >&2
+    exit 1
+  fi
   D8_INPUTS+=("$KOTLIN_STDLIB")
 fi
 
-"$BUILD_TOOLS/d8"   --lib "$ANDROID_JAR"   --min-api 26   --output "$OUT/dex"   "${D8_INPUTS[@]}"
+"$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --min-api 26 --output "$OUT/dex" "${D8_INPUTS[@]}"
+
+# Fail here, not on the phone: a dex without the Kotlin runtime crashes on launch.
+if ! grep -a -q "kotlin/jvm/internal/Intrinsics" "$OUT/dex/classes.dex"; then
+  echo "classes.dex is missing the Kotlin runtime (kotlin/jvm/internal/Intrinsics)" >&2
+  exit 1
+fi
 
 echo "Packaging APK..."
 echo "Packaging launcher icon..."
