@@ -78,6 +78,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
+      - uses: actions/checkout@v5
+
       - uses: actions/download-artifact@v4
         with:
           name: rivo-android-x86_64
@@ -98,26 +100,13 @@ jobs:
           profile: pixel_6
           disable-animations: true
           emulator-options: -no-snapshot -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -camera-back none -camera-front none
-          script: |
-            adb install -r /tmp/rivo-apk/rivo-android-x86_64.apk
-            adb logcat -c
-            adb shell am start -W -n io.rivo.mobile/dev.rune.RuneActivity
-            sleep 25
-            pid=$(adb shell pidof io.rivo.mobile | tr -d '\r')
-            echo "--- pid: ${pid:-none}"
-            adb shell dumpsys activity activities | grep -E "mResumedActivity|io.rivo.mobile" | head -5 || true
-            adb logcat -d -v threadtime > /tmp/rivo-logcat.txt
-            adb shell ls -l /data/tombstones 2>/dev/null | tail -5 || true
-            echo "--- crash-related lines ---"
-            grep -E "Rune|AndroidRuntime|DEBUG|libc|FATAL|rivo" /tmp/rivo-logcat.txt | tail -220 || true
-            if [ -z "${pid:-}" ]; then
-              echo "::error::Rivo crashed or exited after launch"
-              exit 1
-            fi
+          script: bash scripts/android-smoke.sh /tmp/rivo-apk/rivo-android-x86_64.apk
 
-      - name: Upload logcat
+      - name: Upload logcat and screen
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: rivo-android-logcat
-          path: /tmp/rivo-logcat.txt
+          path: |
+            /tmp/rivo-logcat.txt
+            /tmp/rivo-screen.png
