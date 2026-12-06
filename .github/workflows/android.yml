@@ -67,4 +67,48 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: rivo-android-${{ matrix.abi }}
-          path: target/android/rivo-android/${{ matrix.abi }}/*.apk
+          path: target/android/rivo-android/${{ matrix.abi }}/rivo-android-${{ matrix.abi }}.apk
+
+  launch-log:
+    name: Launch on emulator and capture logcat
+    needs: apk
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rivo-android-x86_64
+          path: /tmp/rivo-apk
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Boot emulator, install, launch
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-snapshot -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -camera-back none -camera-front none
+          script: |
+            adb install -r /tmp/rivo-apk/rivo-android-x86_64.apk
+            adb logcat -c
+            adb shell am start -W -n io.rivo.mobile/dev.rune.RuneActivity
+            sleep 25
+            echo "--- pid: $(adb shell pidof io.rivo.mobile || echo none)"
+            adb logcat -d -v threadtime > /tmp/rivo-logcat.txt
+            adb shell ls -l /data/tombstones 2>/dev/null | tail -5 || true
+            echo "--- crash-related lines ---"
+            grep -E "Rune|AndroidRuntime|DEBUG|libc|FATAL|rivo" /tmp/rivo-logcat.txt | tail -220 || true
+
+      - name: Upload logcat
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rivo-android-logcat
+          path: /tmp/rivo-logcat.txt
