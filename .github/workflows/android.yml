@@ -17,7 +17,7 @@ env:
 
 jobs:
   apk:
-    name: Build signed debug APK (${{ matrix.abi }})
+    name: Build signed release APK (${{ matrix.abi }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -59,9 +59,12 @@ jobs:
           upper=$(printf '%s' "$env_name" | tr '[:lower:]' '[:upper:]')
           echo "CARGO_TARGET_${upper}_LINKER=${cc_path}" >> "$GITHUB_ENV"
 
-      - name: Build signed debug APK
+      # Release, not debug: wgpu enables VK_EXT_debug_utils whenever debug_assertions is on
+      # (InstanceFlags::from_build_config), and Android Vulkan drivers crash in
+      # vkSetDebugUtilsObjectNameEXT. Release also matches what ships.
+      - name: Build signed release APK
         shell: bash
-        run: bash scripts/android-build.sh --build-only --abi ${{ matrix.abi }}
+        run: bash scripts/android-build.sh --build-only --release --abi ${{ matrix.abi }}
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
