@@ -106,7 +106,12 @@ fn execute(
         for call in last.tools.iter_mut() {
             if cancel.load(Ordering::Relaxed) { break; }
             let tool = tools.iter().find(|t| t.name() == call.name);
-            let result = match serde_json::from_str(&call.arguments) {
+            let args = serde_json::from_str(&call.arguments);
+            // Snapshot before executing; the diff compares this with the file afterwards.
+            let watched = args.as_ref()
+                .map(|a| crate::diff::watch(&ctx, &call.name, a))
+                .unwrap_or_default();
+            let result = match args {
                 Ok(args) => match tool {
                     Some(t) => t.execute(&ctx, &args),
                     None => Err(format!("unknown or disabled tool: {}", call.name)),
@@ -115,10 +120,14 @@ fn execute(
             };
             let ok = result.is_ok();
             let text = result.unwrap_or_else(|e| e);
-            send(EventKind::ToolFinished { id: call.id.clone(), result: text.clone(), ok });
+            // Build the diff even when the tool failed: apply_patch can write some
+            // files before erroring. A no-op still yields None; `ok` remains unchanged.
+            let diff = crate::diff::build(&watched);
+            send(EventKind::ToolFinished { id: call.id.clone(), result: text.clone(), ok, diff: diff.clone() });
             call.result = Some(text);
             call.ok = ok;
             call.finished = true;
+            call.diff = diff;
         }
     }
 
